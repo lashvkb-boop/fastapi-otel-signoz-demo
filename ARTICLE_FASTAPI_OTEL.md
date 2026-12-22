@@ -16,7 +16,7 @@ Let's build a real order-checkout service (`order-checkout-api`) that solves all
 
 Our demo service processes `POST /orders` through three distinct execution boundaries: a simulated PostgreSQL inventory reservation, an upstream HTTP payment authorization (with controllable retry stalls and `502` failures), and a post-response `BackgroundTasks` webhook dispatcher.
 
-```
+```text
 Incoming Request (with optional W3C `traceparent` header)
         │
         ▼
@@ -53,7 +53,13 @@ Why put an OpenTelemetry Collector in front of SigNoz instead of sending spans d
 
 ---
 
-## Project Layout and Dependencies
+## Prerequisites and Project Layout
+
+To run the local verification suite and export real spans to SigNoz, make sure you have:
+
+- **Python 3.12.10** with `fastapi>=0.115.0` and `uvicorn>=0.32.0` for local execution and tests
+- **Docker Compose v2** (optional, required only when running the local OpenTelemetry Collector container)
+- A **SigNoz Cloud** ingestion key or a **self-hosted SigNoz Community Edition** instance
 
 You can inspect and run the complete working repository inside `otel_fastapi_demo/`:
 
@@ -104,7 +110,7 @@ When an API gateway, Envoy proxy, or upstream service calls FastAPI, it sends a 
 
 Per the W3C Trace Context Level 1 specification, an all-zero `trace-id`, an all-zero `parent-id`, or version `ff` must be rejected cleanly by starting a fresh root trace rather than propagating corrupted IDs into SigNoz.
 
-Another subtle detail shows up when engineers run FastAPI locally on Windows or inside virtualized containers with coarse wall-clock ticks: `time.time_ns()` alone can quantize short spans (under 15 ms) to zero duration, breaking SigNoz waterfall rendering. Anchoring the span's start timestamp with `time.time_ns()` and computing `endTimeUnixNano` from a `time.perf_counter_ns()` delta—the exact pattern used inside the official OpenTelemetry Python SDK—guarantees monotonic, sub-millisecond durations across Linux, macOS, and Windows:
+Another subtle detail shows up when engineers run FastAPI locally on Windows or inside virtualized containers with coarse wall-clock ticks: `time.time_ns()` alone can quantize short spans (under 15 ms) to zero duration, breaking SigNoz waterfall rendering. Anchoring the span's start timestamp with `time.time_ns()` and computing `endTimeUnixNano` from a `time.perf_counter_ns()` delta (the exact pattern used inside the official OpenTelemetry Python SDK) guarantees monotonic, sub-millisecond durations across Linux, macOS, and Windows:
 
 ```python
 # app/telemetry.py (excerpt)
@@ -155,7 +161,7 @@ Here is the core failure mode most FastAPI teams encounter in production.
 
 Inside `POST /orders`, the handler validates inventory, authorizes payment, saves the order, and schedules an asynchronous invoice webhook via `background_tasks.add_task(...)`. When the route returns `OrderResponse`, Starlette flushes the HTTP `201 Created` response, our HTTP middleware exits its `with` block (ending the `POST /orders` span and resetting the `ContextVar`), and *only then* does Starlette invoke the background coroutine.
 
-If `dispatch_invoice_webhook` simply calls `tracer.start_as_current_span(...)` without an explicit carrier, `_CURRENT_SPAN.get()` is `None`—the webhook starts a disconnected root trace with a random `traceId`. Worse, if you run a synchronous background task (`def send_email(...)`), Starlette executes it on an AnyIO worker thread where context propagation behaves differently across Python and Starlette versions.
+If `dispatch_invoice_webhook` calls `tracer.start_as_current_span(...)` without an explicit carrier, `_CURRENT_SPAN.get()` returns `None`. The webhook then starts a disconnected root trace with a random `traceId`. Worse, if you run a synchronous background task (`def send_email(...)`), Starlette executes it on an AnyIO worker thread where context propagation behaves differently across Python and Starlette versions.
 
 ### The Reliable Fix: Explicit W3C Carrier Injection
 
@@ -475,7 +481,7 @@ Instead of scrolling through hundreds of normal 35 ms orders, filter directly on
 serviceName = 'order-checkout-api' AND name = 'http.client.payment_gateway.authorize' AND payment.attempts > 1
 ```
 
-Group the latency chart by `order.tier` (or `server.address`) and plot **p50**, **p95**, and **p99**. When a connection pool saturation incident begins, `payment.attempts = 2` spikes immediately alongside the `payment.gateway.retry` span event—long before overall HTTP error rates move.
+Group the latency chart by `order.tier` (or `server.address`) and plot **p50**, **p95**, and **p99**. When a connection pool saturation incident begins, `payment.attempts = 2` spikes immediately alongside the `payment.gateway.retry` span event, well before overall HTTP error rates move.
 
 ### 2. Inspect the Flamegraph for Post-Response Execution
 
@@ -495,6 +501,15 @@ In SigNoz:
 
 ---
 
+## Limitations and When Not to Use This Architecture
+
+Before copying this setup straight into a high-volume cluster, weigh two operational boundaries:
+
+1. **Multi-replica tail-sampling Collectors require trace-ID routing.** A single OpenTelemetry Collector container handles local testing and modest single-service throughput cleanly. Once you run multiple Collector replicas behind a round-robin load balancer, spans from the same `traceId` land on different pods, breaking `tail_sampling` decisions. Add a gateway tier using the Collector's `loadbalancing` exporter (`routing_key: traceID`) ahead of your tail-sampling tier, or switch to head sampling plus span metrics if you need stateless horizontal scaling.
+2. **FastAPI `BackgroundTasks` gives you zero durability.** Clean `child_span` or `span_link` propagation makes background failures visible, but an in-process task still disappears if a pod gets `SIGKILL` during a rolling deploy or OOM event. For billing webhooks, receipt emails, or retried side effects, move execution to Celery, ARQ, or a transactional outbox worker and propagate context with `span_link` across the broker boundary.
+
+---
+
 ## Production Checklist Before Shipping
 
 Before enabling this instrumentation in a multi-worker FastAPI deployment (`uvicorn --workers 4` or Gunicorn + Uvicorn workers), verify five operational details:
@@ -505,4 +520,4 @@ Before enabling this instrumentation in a multi-worker FastAPI deployment (`uvic
 4. **Match Collector `decision_wait` to your background work.** If using `tail_sampling` with `child_span` mode, keep background tasks shorter than `decision_wait` (10 seconds); anything slower belongs in `span_link` mode or a dedicated Celery/ARQ worker queue.
 5. **Run tracing assertions in CI.** Keep tests like `test_tracing.py` in your pull-request pipeline so broken `traceparent` headers, unnormalized routes, or orphaned `BackgroundTasks` get caught before merge.
 
-With explicit W3C carrier propagation, intentional `child_span` vs. `span_link` modeling, trace-correlated JSON logs, and tail-based sampling into SigNoz, your FastAPI microservices stop hiding latency behind clean medians and give engineers a single, trustworthy timeline from edge request to background completion.
+Explicit W3C carrier injection, deliberate `child_span` vs. `span_link` modeling, trace-correlated JSON logs, and Collector tail sampling keep both edge latency and post-response background work visible in SigNoz. Clone the full FastAPI app, Collector config, and automated test suite at [github.com/lashvkb-boop/fastapi-otel-signoz-demo](https://github.com/lashvkb-boop/fastapi-otel-signoz-demo) and run `python -m unittest discover -s tests -v` before wiring your own ingestion key.
