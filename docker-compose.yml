@@ -1,0 +1,37 @@
+services:
+  order-checkout-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: order-checkout-api
+    ports:
+      - "8000:8000"
+    environment:
+      OTEL_SERVICE_NAME: order-checkout-api
+      OTEL_SERVICE_VERSION: "1.4.2"
+      DEPLOYMENT_ENV: production
+      # Points at the local OpenTelemetry Collector OTLP/HTTP receiver
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318
+      OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: http://otel-collector:4318/v1/traces
+      OTEL_EXPORTER_OTLP_HEADERS: ""
+      # Optional: switch between "child_span" and "span_link" for BackgroundTasks
+      BACKGROUND_TRACE_MODE: child_span
+    depends_on:
+      - otel-collector
+    restart: unless-stopped
+
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.118.0
+    container_name: signoz-edge-otel-collector
+    command: ["--config=/etc/otelcol-contrib/config.yaml"]
+    volumes:
+      - ./otel-collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro
+    ports:
+      - "4317:4317" # OTLP gRPC
+      - "4318:4318" # OTLP HTTP (JSON & Protobuf)
+    environment:
+      # Set SIGNOZ_OTLP_ENDPOINT to "ingest.us.signoz.cloud:443" (SigNoz Cloud)
+      # or "signoz-otel-collector:4317" (Self-Hosted SigNoz Community)
+      SIGNOZ_OTLP_ENDPOINT: ${SIGNOZ_OTLP_ENDPOINT:-ingest.us.signoz.cloud:443}
+      SIGNOZ_INGESTION_KEY: ${SIGNOZ_INGESTION_KEY:-replace-with-your-signoz-ingestion-key}
+    restart: unless-stopped

@@ -1,0 +1,12 @@
+# Core FastAPI runtime (runs demo + unit tests out of the box)
+fastapi>=0.115.0,<1.0.0
+uvicorn[standard]>=0.32.0,<1.0.0
+pydantic>=2.9.0,<3.0.0
+httpx>=0.27.0,<1.0.0
+
+# Production OpenTelemetry SDK & OTLP Exporters (used in Docker / production)
+opentelemetry-distro>=0.50b0
+opentelemetry-exporter-otlp>=1.29.0
+opentelemetry-instrumentation-fastapi>=0.50b0
+opentelemetry-instrumentation-httpx>=0.50b0
+opentelemetry-instrumentation-logging>=0.50b0
